@@ -1,0 +1,257 @@
+import streamlit as st
+from transformers import pipeline, AutoProcessor, BlipForConditionalGeneration
+from PIL import Image
+import torch
+import pandas as pd
+import requests
+from io import BytesIO
+import time
+
+# -----------------------------
+# 1) Model Initialization
+# -----------------------------
+@st.cache_resource
+def load_models():
+    BLIP_MODEL_ID = "Salesforce/blip-image-captioning-large"
+    DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+
+    try:
+        blip_processor = AutoProcessor.from_pretrained(
+            BLIP_MODEL_ID,
+            local_files_only=True
+        )
+        blip_model = BlipForConditionalGeneration.from_pretrained(
+            BLIP_MODEL_ID,
+            local_files_only=True
+        ).to(DEVICE)
+
+        clip = pipeline(
+            "zero-shot-image-classification",
+            model="openai/clip-vit-large-patch14",
+            device=0 if DEVICE == "cuda" else -1,
+            local_files_only=True
+        )
+
+        st.success("✅ Models loaded")
+
+    except Exception as e:
+        st.error("❌ Failed to load models")
+        st.error(str(e))
+        st.stop()
+
+    return blip_processor, blip_model, clip, DEVICE
+
+# -----------------------------
+# 2) CLIP Labels
+# -----------------------------
+PACKAGING_LABELS = [
+    "a retail box only (packaging is the main subject)",
+    "a product shown in its retail box (packaging visible)",
+    "a boxed consumer product with large brand text on the box",
+    "a cardboard retail package with printed marketing graphics",
+    "a lifestyle product photo with branding in the background",
+    "a standalone appliance product photo with no box",
+]
+
+STRONG_PACKAGING_LABELS = {
+    "a retail box only (packaging is the main subject)",
+    "a product shown in its retail box (packaging visible)",
+}
+
+POSITIVE_LABELS = {
+    "a retail box only (packaging is the main subject)",
+    "a product shown in its retail box (packaging visible)",
+    "a boxed consumer product with large brand text on the box",
+    "a cardboard retail package with printed marketing graphics",
+}
+
+# -----------------------------
+# 3) Scoring Helpers
+# -----------------------------
+def confidence_band(score: float) -> str:
+    if score >= 0.70:
+        return "High"
+    elif score >= 0.50:
+        return "Medium"
+    elif score >= 0.35:
+        return "Low"
+    else:
+        return "None"
+
+def determine_verdict(best_label, best_score, background_score):
+    # Strong packaging labels get a lower dominance threshold
+    if best_label in STRONG_PACKAGING_LABELS and best_score >= 0.50:
+        return "Packaging-Dominant"
+
+    # General packaging labels require higher confidence
+    if best_label in POSITIVE_LABELS and best_score >= 0.65:
+        return "Packaging-Dominant"
+
+    # Background branding guardrail
+    if background_score >= 0.40:
+        return "Not Packaging"
+
+    if best_label in POSITIVE_LABELS and best_score >= 0.40:
+        return "Ambiguous"
+
+    return "Not Packaging"
+
+# -----------------------------
+# 4) Image Processing
+# -----------------------------
+def process_single_image(img, blip_processor, blip_model, clip, DEVICE):
+    img = img.convert("RGB")
+
+    # -------- BLIP caption (verbose, steered) --------
+    inputs = blip_processor(
+        images=img,
+        text="Describe the image in detail, including products, packaging, and setting.",
+        return_tensors="pt"
+    ).to(DEVICE)
+
+    with torch.no_grad():
+        out_ids = blip_model.generate(
+            **inputs,
+            max_new_tokens=120,
+            num_beams=5,
+            repetition_penalty=1.2
+        )
+
+    caption = blip_processor.batch_decode(
+        out_ids, skip_special_tokens=True
+    )[0]
+
+    # -------- CLIP classification --------
+    preds = clip(img, candidate_labels=PACKAGING_LABELS)
+
+    best_pred = max(preds, key=lambda x: x["score"])
+    best_label = best_pred["label"]
+    best_score = round(best_pred["score"], 3)
+
+    background_score = max(
+        (p["score"] for p in preds if "background" in p["label"]),
+        default=0.0
+    )
+
+    verdict = determine_verdict(best_label, best_score, background_score)
+    confidence = confidence_band(best_score)
+
+    details = "\n".join(
+        f"{p['label']}: {round(p['score'], 3)}" for p in preds
+    )
+
+    return {
+        "Caption": caption,
+        "Highest Score Label": best_label,
+        "Score": best_score,
+        "Verdict": verdict,
+        "Confidence": confidence,
+        "Details": details,
+        "Image": img
+    }
+
+# -----------------------------
+# 5) Streamlit UI
+# -----------------------------
+st.set_page_config(
+    page_title="Image description bot",
+    page_icon="🖼️",
+    layout="wide"
+)
+
+st.title("🖼️ Image description bot")
+
+st.markdown("""
+### Overview & Methodology
+
+This tool determines whether **retail packaging is the dominant visual subject**.
+
+**BLIP** generates a detailed caption describing products, packaging, and context.  
+**CLIP** evaluates which semantic description best matches the image.
+
+Packaging is flagged **only when it is visually dominant**, not merely present in the background.
+""")
+
+with st.spinner("Loading models..."):
+    blip_processor, blip_model, clip, DEVICE = load_models()
+
+with st.sidebar:
+    uploaded_files = st.file_uploader(
+        "Upload Images",
+        type=["jpg", "jpeg", "png"],
+        accept_multiple_files=True
+    )
+    url_input = st.text_input("Or enter Image URL")
+    analyze_btn = st.button("🔍 Analyze Images", type="primary")
+
+# -----------------------------
+# 6) Main Execution
+# -----------------------------
+if analyze_btn:
+    images = []
+
+    if uploaded_files:
+        images.extend(Image.open(f) for f in uploaded_files)
+
+    if url_input:
+        try:
+            r = requests.get(url_input, timeout=10)
+            images.append(Image.open(BytesIO(r.content)))
+        except Exception as e:
+            st.error(f"URL load failed: {e}")
+
+    if not images:
+        st.warning("No images provided")
+        st.stop()
+
+    progress = st.progress(0)
+    status = st.empty()
+    runtime = st.empty()
+
+    start = time.perf_counter()
+    results = []
+
+    for i, img in enumerate(images):
+        status.markdown(f"Processing image {i+1}/{len(images)}")
+
+        result = process_single_image(
+            img, blip_processor, blip_model, clip, DEVICE
+        )
+        results.append(result)
+
+        progress.progress(int(((i+1)/len(images))*100))
+        runtime.markdown(f"⏱️ Elapsed: {time.perf_counter() - start:.2f}s")
+
+        col1, col2 = st.columns([1, 2])
+        with col1:
+            st.image(result["Image"], use_container_width=True)
+
+        with col2:
+            st.subheader(f"Image {i+1}")
+            st.markdown(f"**Caption:** {result['Caption']}")
+            st.markdown(f"**Highest Score Label:** {result['Highest Score Label']}")
+            st.markdown(f"**Score:** {result['Score']}")
+            st.markdown(f"**Verdict:** `{result['Verdict']}`")
+            st.markdown(f"**Confidence:** {result['Confidence']}")
+
+            with st.expander("Score Breakdown"):
+                st.text(result["Details"])
+
+        st.divider()
+
+    status.success("✅ Analysis complete")
+    runtime.markdown(f"Total runtime: {time.perf_counter() - start:.2f}s")
+
+    df = pd.DataFrame([
+        {k: v for k, v in r.items() if k != "Image"} for r in results
+    ])
+
+    st.dataframe(df, use_container_width=True)
+    st.download_button(
+        "📥 Download CSV",
+        df.to_csv(index=False),
+        "image_description_results.csv"
+    )
+
+else:
+    st.info("Upload images or provide a URL to begin")
